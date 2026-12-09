@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+PORT="${PORT:-8080}"
+LOG_FILE="./access.log"
+
+rm -f stream
+mkfifo stream
+
+while true; do
+  {
+    nc -v -l "$PORT" -w 1 < stream 2>&1 1>&3 | {
+      CLIENT_IP=""
+      while IFS= read -r line; do
+        # nc -v の接続元IP行を抽出（環境により "Connection from 192.0.2.10 port ..." や "connect to ... from [192.0.2.10]" になる）
+        if [[ -z "$CLIENT_IP" && "$line" =~ ([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9a-fA-F:]+:+)+[0-9a-fA-F]+ ]]; then
+          CLIENT_IP="${BASH_REMATCH[0]}"
+        fi
+      done
+      printf "%s\n" "$CLIENT_IP" > client_ip.tmp
+    }
+  } 3>&1 | {
+    TS=$(date "+%Y-%m-%d %H:%M")
+    read -r REQUEST_LINE
+    # HTTPリクエスト行は CRLF (\r\n) なので \r を除去
+    REQUEST_LINE="${REQUEST_LINE%$'\r'}"
+    read -r METHOD REQUEST_PATH VERSION <<< "$REQUEST_LINE"
+
+    CLIENT_IP=$(cat client_ip.tmp 2>/dev/null)
+    CLIENT_IP="${CLIENT_IP:-unknown}"
+
+    if [ "$METHOD" = "GET" ] && [ -n "$REQUEST_PATH" ]; then
+      BODY=$(./get_content.sh "$REQUEST_PATH" 2>&1)
+      RC=$?
+      if [ "$RC" -eq 0 ]; then
+        RESULT="200 OK"
+        printf "%s\n" "$BODY"
+      else
+        RESULT="500 ERROR (rc=${RC})"
+        printf "Error\n"
+      fi
+    else
+      RESULT="400 BAD_REQUEST"
+      printf "Bad Request\n"
+    fi
+
+    printf "%s | %s | %s | %s\n" "$TS" "$CLIENT_IP" "${REQUEST_LINE:-empty}" "$RESULT" >> "$LOG_FILE"
+  } > stream
+done
